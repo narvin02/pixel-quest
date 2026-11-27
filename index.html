@@ -1,0 +1,1220 @@
+
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PIXEL QUEST</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#111827;color:white;font-family:monospace;text-align:center}
+h1{color:#facc15;margin:12px;font-size:36px}
+#gameWrap{width:min(960px,98vw);margin:auto}
+canvas{width:100%;height:auto;display:block;border:4px solid white;background:#7dd3fc;image-rendering:pixelated}
+#hud{display:flex;justify-content:space-around;gap:8px;flex-wrap:wrap;background:#1f2937;padding:10px;font-size:15px}
+#controls{padding:8px}
+button{font-family:monospace;font-weight:bold;padding:10px 14px;margin:4px;background:#facc15;color:#111827;border:2px solid white;border-radius:5px;cursor:pointer}
+button:disabled{opacity:.4;cursor:not-allowed}
+#message{min-height:22px;color:#fde68a}
+#overlay{display:none;position:fixed;inset:0;background:#000c;z-index:10;align-items:center;justify-content:center;padding:12px}
+#panel{background:#1e293b;border:4px solid #facc15;padding:20px;width:min(560px,96vw);max-height:90vh;overflow:auto}
+#panel h2{color:#facc15}
+.shopRow{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px;margin:6px 0;background:#334155;text-align:left}
+.shopRow button{white-space:nowrap}
+.small{font-size:12px;color:#cbd5e1}
+</style>
+</head>
+<body>
+
+<h1>⚔ PIXEL QUEST ⚔</h1>
+
+<div id="gameWrap">
+ <div id="hud">
+  <span id="stageText">ステージ：---</span>
+  <span id="coinText">コイン：0</span>
+  <span id="lifeText">ライフ：3 / 3</span>
+  <span id="timeText">時間：---</span>
+  <span id="bossText">ボス：---</span>
+ </div>
+ <canvas id="game" width="960" height="480"></canvas>
+ <div id="controls">
+  <button id="howButton">操作方法</button>
+  <button id="abilityButton">能力確認</button>
+  <button id="shopButton" disabled>ショップ</button>
+  <div id="message">ゲームスタートを押してね！</div>
+ </div>
+</div>
+
+<div id="overlay">
+ <div id="panel">
+  <h2 id="panelTitle"></h2>
+  <div id="panelInfo"></div>
+  <div id="shopItems"></div>
+  <button id="continueButton">閉じる</button>
+ </div>
+</div>
+
+<script>
+"use strict";
+
+const canvas=document.getElementById("game");
+const ctx=canvas.getContext("2d");
+const $=id=>document.getElementById(id);
+
+const overlay=$("overlay");
+const panelTitle=$("panelTitle");
+const panelInfo=$("panelInfo");
+const shopItems=$("shopItems");
+const continueButton=$("continueButton");
+
+const stages=[
+ {name:"平原",boss:"キングスライム",sky:"#7dd3fc",ground:"#65a30d",bossHP:8},
+ {name:"地獄",boss:"悪魔",sky:"#7f1d1d",ground:"#451a03",bossHP:18},
+ {name:"天国",boss:"守護天使",sky:"#c4b5fd",ground:"#e0e7ff",bossHP:25}
+];
+
+const WORLD_WIDTH=3000;
+const GROUND_Y=410;
+const gravity=.58;
+const BOSS_AREA_START=WORLD_WIDTH-750;
+
+const HELL_DANGER_SPAWN=.15;
+const HEAVEN_HEAL_SPAWN=.05;
+
+// ダッシュのクールタイム：10秒
+const DASH_COOLDOWN=10000;
+
+let stageIndex=0;
+let coins=0;
+let timeLeft=180;
+let cameraX=0;
+let gameStarted=false;
+let paused=true;
+let gameOver=false;
+let shopOpen=false;
+let shopAvailable=false;
+let stageCleared=false;
+let lastTime=0;
+let keys={};
+
+let upgrades={
+ doubleJump:false,
+ dash:false,
+ shield:0,
+ power:0,
+ life:0
+};
+
+let player={
+ x:60,y:350,w:28,h:38,
+ vx:0,vy:0,speed:4.2,
+ life:3,maxLife:3,
+ jumps:0,onGround:false,
+ invincible:0,
+ dashTimer:0,
+ dashCooldown:0,
+ dashDirection:1,
+ dashHitEnemies:new Set(),
+ dashHitBoss:false,
+ attackCooldown:0,
+ facing:1
+};
+
+let platforms=[];
+let enemies=[];
+let coinsOnMap=[];
+let bullets=[];
+let boss={};
+let exitX=WORLD_WIDTH-100;
+let checkpoint={x:60,y:GROUND_Y-38};
+let shopSignX=950;
+let modalReturnPaused=true;
+
+const shop=[
+ {id:"doubleJump",name:"ダブルジャンプ",price:30,desc:"空中でもう一度ジャンプできる"},
+ {id:"dash",name:"ダッシュ攻撃",price:40,desc:"Shiftキーで高速移動しながら攻撃・10秒クールタイム"},
+ {id:"shield",name:"シールド",price:50,desc:"次のダメージを1回防ぐ"},
+ {id:"power",name:"攻撃強化",price:60,desc:"攻撃力が1上がる"},
+ {id:"life",name:"ライフ増加",price:100,desc:"最大ライフと現在ライフを1増やす（最大5回）"}
+];
+
+function updateHUD(){
+ $("stageText").textContent="ステージ："+(gameStarted?stages[stageIndex].name:"---");
+ $("coinText").textContent="コイン："+coins;
+ $("lifeText").textContent="ライフ："+player.life+" / "+player.maxLife;
+ $("timeText").textContent="時間："+Math.max(0,Math.ceil(timeLeft));
+ $("bossText").textContent=boss.hp>0&&boss.active?
+  "ボスHP："+boss.hp+"/"+boss.maxHp:
+  (stageCleared?"ボス撃破！":"ボス：未遭遇");
+ $("shopButton").disabled=!shopAvailable;
+}
+
+function showPanel(title,html,buttonText,callback){
+ modalReturnPaused=paused;
+ paused=true;
+ keys={};
+ panelTitle.textContent=title;
+ panelInfo.innerHTML=html;
+ shopItems.innerHTML="";
+ continueButton.textContent=buttonText||"閉じる";
+ continueButton.onclick=callback||closePanel;
+ overlay.style.display="flex";
+}
+
+function closePanel(){
+ overlay.style.display="none";
+ shopOpen=false;
+ paused=modalReturnPaused;
+ keys={};
+ updateHUD();
+}
+
+function showHowTo(){
+ showPanel("操作方法",`
+ <p>← → / A D：左右移動</p>
+ <p>Space / ↑ / W：ジャンプ</p>
+ <p>J / X：通常攻撃</p>
+ <p>Shift：ダッシュ攻撃（購入後）</p>
+ <p class="small">ダッシュ攻撃は発動後10秒間、再使用できないよ！</p>
+ <p>E：ショップを開く（看板付近）</p>
+ <p>Esc：開いている画面を閉じる</p>
+ <hr>
+ <p>敵の上から踏むと倒せる！コイン5枚ゲット！</p>
+ <p>地獄の赤い敵は踏めないので注意！</p>
+ <p>天国には倒すとライフが回復する敵がいるぞ！</p>
+ <p class="small">敵を倒してコインを集め、ボスを倒して出口を目指そう！</p>
+ `,"戻る",closePanel);
+}
+
+function openAbility(){
+ const dashStatus=!upgrades.dash
+  ?"未取得"
+  :player.dashCooldown>0
+   ?"再使用まで約"+Math.ceil(player.dashCooldown/1000)+"秒"
+   :"使用可能";
+
+ showPanel("能力確認",`
+ <p>ダブルジャンプ：${upgrades.doubleJump?"取得済み":"未取得"}</p>
+ <p>ダッシュ攻撃：${upgrades.dash?"取得済み":"未取得"}</p>
+ <p>ダッシュ状態：${dashStatus}</p>
+ <p>シールド：${upgrades.shield}回分</p>
+ <p>攻撃強化：${upgrades.power}段階</p>
+ <p>ライフ増加：${upgrades.life} / 5回</p>
+ <hr>
+ <p>攻撃力：${1+upgrades.power}</p>
+ <p>最大ライフ：${player.maxLife}</p>
+ `,"閉じる",closePanel);
+}
+
+function itemOwned(item){
+ if(item.id==="doubleJump"||item.id==="dash")return upgrades[item.id];
+ if(item.id==="life")return upgrades.life>=5;
+ return false;
+}
+
+function openShop(){
+ if(!shopAvailable)return;
+
+ if(!shopOpen){
+  modalReturnPaused=paused;
+  shopOpen=true;
+  paused=true;
+  keys={};
+ }
+
+ overlay.style.display="flex";
+ panelTitle.textContent="ショップ";
+ panelInfo.innerHTML=`<p>所持コイン：<strong>${coins}</strong></p><p class="small">買いたい能力を選んでね！</p>`;
+ shopItems.innerHTML="";
+
+ shop.forEach(item=>{
+  const row=document.createElement("div");
+  row.className="shopRow";
+
+  const info=document.createElement("div");
+  const name=document.createElement("strong");
+  name.textContent=item.name;
+  const desc=document.createElement("div");
+  desc.className="small";
+  desc.textContent=item.desc;
+  info.append(name,desc);
+
+  const btn=document.createElement("button");
+  btn.textContent=itemOwned(item)?"購入済み":item.price+"コイン";
+  btn.disabled=itemOwned(item)||coins<item.price;
+
+  btn.addEventListener("click",()=>{
+   if(itemOwned(item)||coins<item.price)return;
+
+   coins-=item.price;
+
+   if(item.id==="doubleJump")upgrades.doubleJump=true;
+   if(item.id==="dash")upgrades.dash=true;
+   if(item.id==="shield")upgrades.shield++;
+   if(item.id==="power")upgrades.power++;
+
+   if(item.id==="life"){
+    upgrades.life++;
+    player.maxLife++;
+    player.life=Math.min(player.maxLife,player.life+1);
+   }
+
+   updateHUD();
+   openShop();
+  });
+
+  row.append(info,btn);
+  shopItems.appendChild(row);
+ });
+
+ continueButton.textContent="閉じる";
+ continueButton.onclick=closePanel;
+}
+
+function makeStage(){
+ const s=stages[stageIndex];
+
+ platforms=[];
+ enemies=[];
+ coinsOnMap=[];
+ bullets=[];
+ cameraX=0;
+
+ const gaps=[
+  [500,590],[1120,1210],[1780,1880],[2350,2450]
+ ];
+
+ let start=0;
+ for(const [a,b] of gaps){
+  if(a>start)platforms.push({x:start,y:GROUND_Y,w:a-start,h:70});
+  start=b;
+ }
+ platforms.push({x:start,y:GROUND_Y,w:WORLD_WIDTH-start,h:70});
+
+ const ledges=[
+  [220,335,130],[390,285,110],
+  [690,330,140],[850,270,130],
+  [1080,330,130],[1300,290,150],
+  [1510,330,120],[1680,270,150],
+  [1950,325,140],[2150,275,130]
+ ];
+
+ for(const [x,y,w] of ledges){
+  if(x+w>=BOSS_AREA_START)continue;
+  platforms.push({x,y,w,h:18});
+ }
+
+ for(let x=150;x<BOSS_AREA_START-100;x+=115){
+  const elevated=(Math.floor(x/115)%3===1);
+  coinsOnMap.push({
+   x,
+   y:elevated?GROUND_Y-115:GROUND_Y-35,
+   taken:false
+  });
+ }
+
+ for(let i=0;i<15;i++){
+  const x=300+i*175;
+
+  if(x>=BOSS_AREA_START-50)continue;
+  if(gaps.some(([a,b])=>x>a-30&&x<b+30))continue;
+
+  let type="normal";
+
+  if(stageIndex===1&&Math.random()<HELL_DANGER_SPAWN){
+   type="danger";
+  }
+
+  if(stageIndex===2&&Math.random()<HEAVEN_HEAL_SPAWN){
+   type="healer";
+  }
+
+  enemies.push({
+   x,y:GROUND_Y-30,w:28,h:30,
+   hp:2,vx:i%2?1.1:-1.1,
+   minX:x-65,maxX:x+65,
+   alive:true,type
+  });
+ }
+
+ boss={
+  x:WORLD_WIDTH-330,y:GROUND_Y-90,w:80,h:90,
+  hp:s.bossHP,maxHp:s.bossHP,
+  active:false,attackTimer:1500,
+  direction:1
+ };
+
+ exitX=WORLD_WIDTH-90;
+ checkpoint={x:60,y:GROUND_Y-38};
+ shopSignX=950;
+ shopAvailable=false;
+ shopOpen=false;
+ stageCleared=false;
+ timeLeft=180;
+
+ player.x=60;
+ player.y=GROUND_Y-player.h;
+ player.vx=0;
+ player.vy=0;
+ player.jumps=0;
+ player.invincible=0;
+ player.dashTimer=0;
+ player.dashHitEnemies=new Set();
+ player.dashHitBoss=false;
+
+ // dashCooldownはここではリセットしない。
+ // ステージを移動してもクールタイムを引き継ぐ。
+
+ $("message").textContent=s.name+"ステージに挑戦！";
+ updateHUD();
+}
+
+function startGame(){
+ gameStarted=true;
+ gameOver=false;
+ stageIndex=0;
+ coins=0;
+ upgrades={doubleJump:false,dash:false,shield:0,power:0,life:0};
+ player.life=3;
+ player.maxLife=3;
+ player.facing=1;
+ player.dashCooldown=0;
+ overlay.style.display="none";
+ keys={};
+ makeStage();
+ paused=false;
+ modalReturnPaused=false;
+ lastTime=performance.now();
+ updateHUD();
+}
+
+function restartGame(){
+ startGame();
+}
+
+function showTitle(){
+ showPanel("PIXEL QUEST",`
+ <p>3つの世界を冒険し、ボスを倒そう！</p>
+ <p>平原 → 地獄 → 天国</p>
+ <p class="small">コインを集めて能力を強化しよう！</p>
+ `,"ゲームスタート",startGame);
+ paused=true;
+}
+
+function endGame(clear){
+ paused=true;
+ gameOver=true;
+ showPanel(clear?"ゲームクリア！":"ゲームオーバー",
+ clear?`<p>おめでとう！全ステージクリア！</p><p>コイン：${coins}</p>`:
+ `<p>ライフがなくなってしまった……</p><p>もう一度挑戦しよう！</p>`,
+ "もう一度遊ぶ",restartGame);
+}
+
+function nextStage(){
+ if(stageIndex<2){
+  stageIndex++;
+  makeStage();
+  paused=false;
+  keys={};
+ }else{
+  endGame(true);
+ }
+}
+
+function loseLife(){
+ if(player.invincible>0)return;
+
+ if(upgrades.shield>0){
+  upgrades.shield--;
+  player.invincible=100;
+  $("message").textContent="シールドが攻撃を防いだ！";
+  updateHUD();
+  return;
+ }
+
+ player.life--;
+ player.invincible=100;
+ updateHUD();
+
+ if(player.life<=0){
+  endGame(false);
+  return;
+ }
+
+ player.x=checkpoint.x;
+ player.y=checkpoint.y;
+ player.vx=0;
+ player.vy=0;
+ player.dashTimer=0;
+}
+
+function healPlayer(){
+ if(player.life<player.maxLife){
+  player.life++;
+  $("message").textContent="回復モブを倒した！ライフが1回復！";
+ }else{
+  $("message").textContent="回復モブを倒した！ライフは満タンだ！";
+ }
+ updateHUD();
+}
+
+function defeatEnemy(e){
+ if(!e.alive)return;
+
+ e.alive=false;
+ coins+=5;
+
+ if(e.type==="healer"){
+  healPlayer();
+ }else if(e.type==="danger"){
+  $("message").textContent="危険な敵を倒した！コイン+5";
+ }else{
+  $("message").textContent="敵を倒した！コイン+5";
+ }
+
+ updateHUD();
+}
+
+function damageBoss(damage){
+ if(!boss.active||boss.hp<=0)return;
+
+ boss.hp=Math.max(0,boss.hp-damage);
+
+ if(boss.hp<=0){
+  stageCleared=true;
+  $("message").textContent=stages[stageIndex].boss+"撃破！出口が開いた！";
+ }
+
+ updateHUD();
+}
+
+function attack(){
+ if(!gameStarted||paused||player.attackCooldown>0)return;
+ player.attackCooldown=22;
+
+ const range=58;
+ const damage=1+upgrades.power;
+
+ for(const e of enemies){
+  if(!e.alive)continue;
+
+  if(Math.abs((e.x+e.w/2)-(player.x+player.w/2))<range&&
+     Math.abs(e.y-player.y)<55){
+   e.hp-=damage;
+   if(e.hp<=0)defeatEnemy(e);
+  }
+ }
+
+ if(
+  boss.active&&
+  boss.hp>0&&
+  Math.abs((boss.x+boss.w/2)-(player.x+player.w/2))<150&&
+  Math.abs((boss.y+boss.h/2)-(player.y+player.h/2))<130
+ ){
+  damageBoss(damage);
+ }
+ updateHUD();
+}
+
+// ダッシュ開始
+function startDash(){
+ if(
+  !gameStarted||
+  paused||
+  !upgrades.dash||
+  player.dashTimer>0||
+  player.dashCooldown>0
+ )return;
+
+ player.dashTimer=12;
+
+ // 発動した瞬間から10秒のクールタイム
+ player.dashCooldown=DASH_COOLDOWN;
+
+ player.dashHitEnemies=new Set();
+ player.dashHitBoss=false;
+
+ // 入力方向がなければ最後に向いていた方向へ進む
+ if(keys.ArrowLeft||keys.a||keys.A){
+  player.dashDirection=-1;
+ }else if(keys.ArrowRight||keys.d||keys.D){
+  player.dashDirection=1;
+ }else{
+  player.dashDirection=player.facing;
+ }
+
+ player.vx=player.dashDirection*12;
+ $("message").textContent="ダッシュ攻撃！";
+}
+
+// ダッシュ中の敵への攻撃
+function dashHitEnemy(e){
+ if(!e.alive||player.dashHitEnemies.has(e))return;
+
+ player.dashHitEnemies.add(e);
+ e.hp-=1+upgrades.power;
+
+ if(e.hp<=0){
+  defeatEnemy(e);
+ }else{
+  $("message").textContent="ダッシュ攻撃がヒット！";
+ }
+}
+
+// ジャンプ
+function jump(){
+ if(!gameStarted||paused)return;
+
+ if(player.onGround){
+  player.vy=-11.5;
+  player.onGround=false;
+  player.jumps=1;
+ }else if(upgrades.doubleJump&&player.jumps<2){
+  player.vy=-10.5;
+  player.jumps=2;
+ }
+}
+
+function nearShop(){
+ return Math.abs(player.x-shopSignX)<90;
+}
+
+function update(dt){
+ // クールタイムをミリ秒単位で減らす
+ // ポーズ中はupdate自体が呼ばれないため、時間も止まる
+ player.dashCooldown=Math.max(0,player.dashCooldown-dt);
+
+ const f=Math.min(dt/16.67,2);
+
+ timeLeft-=dt/1000;
+ if(timeLeft<=0){
+  timeLeft=0;
+  endGame(false);
+  return;
+ }
+
+ const dashing=player.dashTimer>0;
+
+ if(dashing){
+  player.vx=player.dashDirection*12;
+ }else{
+  if(keys.ArrowLeft||keys.a||keys.A){
+   player.vx=-player.speed;
+   player.facing=-1;
+  }else if(keys.ArrowRight||keys.d||keys.D){
+   player.vx=player.speed;
+   player.facing=1;
+  }else{
+   player.vx*=.78;
+  }
+ }
+
+ const oldY=player.y;
+ const oldBottom=oldY+player.h;
+
+ player.x+=player.vx*f;
+ player.x=Math.max(0,Math.min(WORLD_WIDTH-player.w,player.x));
+
+ player.vy+=gravity*f;
+ player.y+=player.vy*f;
+ player.onGround=false;
+
+ for(const p of platforms){
+  const overlapX=player.x+player.w>p.x&&player.x<p.x+p.w;
+  const crossed=oldBottom<=p.y+8&&player.y+player.h>=p.y;
+
+  if(overlapX&&crossed&&player.vy>=0){
+   player.y=p.y-player.h;
+   player.vy=0;
+   player.onGround=true;
+   player.jumps=0;
+  }
+ }
+
+ if(player.y>540){
+  loseLife();
+  if(gameOver)return;
+ }
+
+ if(player.invincible>0)player.invincible--;
+ if(player.attackCooldown>0)player.attackCooldown--;
+
+ if(player.x>1450&&checkpoint.x<1400){
+  checkpoint={x:1450,y:GROUND_Y-player.h};
+  $("message").textContent="チェックポイント到達！";
+ }
+
+ // コイン取得
+ for(const c of coinsOnMap){
+  if(!c.taken&&Math.abs(player.x-c.x)<25&&Math.abs(player.y-c.y)<40){
+   c.taken=true;
+   coins++;
+  }
+ }
+
+ // モブの移動・接触・ダッシュ攻撃
+ for(const e of enemies){
+  if(!e.alive)continue;
+
+  e.x+=e.vx*f;
+  if(e.x<e.minX||e.x>e.maxX)e.vx*=-1;
+
+  const overlapX=player.x+player.w>e.x&&player.x<e.x+e.w;
+  const overlapY=player.y+player.h>e.y&&player.y<e.y+e.h;
+  const playerBottom=player.y+player.h;
+
+  if(!overlapX||!overlapY)continue;
+
+  // ダッシュ中は敵に触れると攻撃。接触ダメージは受けない
+  if(dashing){
+   dashHitEnemy(e);
+   continue;
+  }
+
+  // 地獄の危険モブは踏めない。接触するとダメージ
+  if(e.type==="danger"){
+   loseLife();
+   if(gameOver)return;
+   continue;
+  }
+
+  // 通常モブ・回復モブは上から踏める
+  if(
+   player.vy>0&&
+   oldBottom<=e.y+8&&
+   playerBottom>=e.y&&
+   playerBottom<=e.y+18
+  ){
+   player.y=e.y-player.h;
+   player.vy=-9;
+   player.onGround=false;
+   player.jumps=1;
+   defeatEnemy(e);
+  }else{
+   loseLife();
+   if(gameOver)return;
+  }
+ }
+
+ if(player.x>shopSignX-90){
+  shopAvailable=true;
+ }
+ if(nearShop()&&shopAvailable){
+  $("message").textContent="ショップ看板の近くで E キー またはショップボタン！";
+ }
+
+ if(player.x>boss.x-260)boss.active=true;
+
+ if(boss.active&&boss.hp>0){
+  boss.x+=boss.direction*(
+   stageIndex===2?1.0:
+   stageIndex===1?0.6:0.4
+  )*f;
+
+  if(boss.x<WORLD_WIDTH-450||boss.x>WORLD_WIDTH-220){
+   boss.direction*=-1;
+  }
+
+  boss.attackTimer-=dt;
+  if(boss.attackTimer<=0){
+   shootBoss();
+   boss.attackTimer=stageIndex===0?2200:stageIndex===1?1500:1000;
+  }
+
+  const overlapBossX=
+   player.x+player.w>boss.x+8&&
+   player.x<boss.x+boss.w-8;
+
+  const overlapBossY=
+   player.y+player.h>boss.y+8&&
+   player.y<boss.y+boss.h;
+
+  const playerBottom=player.y+player.h;
+
+  const stompBoss=
+   overlapBossX&&
+   overlapBossY&&
+   player.vy>0&&
+   oldBottom<=boss.y+18&&
+   playerBottom>=boss.y&&
+   playerBottom<=boss.y+35;
+
+  // ダッシュ中にボスへ触れたら一度だけ攻撃
+  if(dashing&&overlapBossX&&overlapBossY){
+   if(!player.dashHitBoss){
+    damageBoss(1+upgrades.power);
+    player.dashHitBoss=true;
+    $("message").textContent="ボスにダッシュ攻撃！";
+   }
+  }
+  // 通常時のボス踏みつけ
+  else if(stompBoss){
+   damageBoss(1+upgrades.power);
+   player.y=boss.y-player.h;
+   player.vy=-10;
+   player.onGround=false;
+   player.jumps=1;
+  }
+  // ダッシュ中以外の接触はダメージ
+  else if(overlapBossX&&overlapBossY&&!dashing){
+   loseLife();
+   if(gameOver)return;
+  }
+ }
+
+ // ボスの玉との当たり判定
+ for(const b of bullets){
+  b.x+=b.vx*f;
+  b.y+=b.vy*f;
+
+  // 見た目は半径9px、当たり判定だけ半径4px
+  const hitRadius=4;
+
+  const closestX=Math.max(player.x,Math.min(b.x,player.x+player.w));
+  const closestY=Math.max(player.y,Math.min(b.y,player.y+player.h));
+
+  const dx=b.x-closestX;
+  const dy=b.y-closestY;
+
+  if(dx*dx+dy*dy<hitRadius*hitRadius){
+   loseLife();
+   b.x=-100;
+   if(gameOver)return;
+  }
+ }
+
+ bullets=bullets.filter(b=>
+  b.x>-50&&b.x<WORLD_WIDTH+50&&b.y>-50&&b.y<550
+ );
+
+ // ダッシュ時間を減らす
+ if(player.dashTimer>0){
+  player.dashTimer--;
+  if(player.dashTimer===0){
+   player.vx=0;
+  }
+ }
+
+ if(stageCleared&&player.x>exitX-30){
+  nextStage();
+  return;
+ }
+
+ cameraX=Math.max(0,Math.min(WORLD_WIDTH-canvas.width,player.x-350));
+ updateHUD();
+}
+
+function shootBoss(){
+ const count=stageIndex===0?1:stageIndex===1?2:3;
+
+ for(let i=0;i<count;i++){
+  const dx=player.x-boss.x;
+  const dy=player.y-boss.y;
+  const angle=Math.atan2(dy,dx)+(i-(count-1)/2)*.23;
+  const speed=stageIndex===2?4.2:3.2;
+
+  bullets.push({
+   x:boss.x+boss.w/2,
+   y:boss.y+boss.h/2,
+   vx:Math.cos(angle)*speed,
+   vy:Math.sin(angle)*speed,
+   r:9
+  });
+ }
+}
+
+// ボスの見た目
+function drawBoss(){
+ if(boss.hp<=0)return;
+
+ const x=boss.x;
+ const y=boss.y;
+
+ if(stageIndex===0){
+  // キングスライム
+  ctx.fillStyle="#16a34a";
+  ctx.beginPath();
+  ctx.moveTo(x+5,y+boss.h);
+  ctx.quadraticCurveTo(x-5,y+35,x+15,y+15);
+  ctx.quadraticCurveTo(x+40,y-5,x+65,y+15);
+  ctx.quadraticCurveTo(x+90,y+35,x+75,y+boss.h);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle="#facc15";
+  ctx.beginPath();
+  ctx.moveTo(x+18,y+12);
+  ctx.lineTo(x+15,y-10);
+  ctx.lineTo(x+32,y+2);
+  ctx.lineTo(x+42,y-14);
+  ctx.lineTo(x+53,y+2);
+  ctx.lineTo(x+68,y-10);
+  ctx.lineTo(x+65,y+12);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle="#111827";
+  ctx.fillRect(x+23,y+38,9,10);
+  ctx.fillRect(x+52,y+38,9,10);
+
+  ctx.fillStyle="white";
+  ctx.fillRect(x+25,y+39,4,4);
+  ctx.fillRect(x+54,y+39,4,4);
+
+ }else if(stageIndex===1){
+  // 悪魔
+  ctx.fillStyle="#7f1d1d";
+  ctx.beginPath();
+  ctx.moveTo(x+15,y+35);
+  ctx.lineTo(x-25,y+5);
+  ctx.lineTo(x-10,y+65);
+  ctx.lineTo(x+18,y+75);
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(x+65,y+35);
+  ctx.lineTo(x+105,y+5);
+  ctx.lineTo(x+90,y+65);
+  ctx.lineTo(x+62,y+75);
+  ctx.fill();
+
+  ctx.fillStyle="#991b1b";
+  ctx.fillRect(x+12,y+20,56,65);
+
+  ctx.fillStyle="#dc2626";
+  ctx.fillRect(x+10,y+10,60,48);
+
+  ctx.fillStyle="#fef2f2";
+  ctx.beginPath();
+  ctx.moveTo(x+18,y+15);
+  ctx.lineTo(x+5,y-12);
+  ctx.lineTo(x+32,y+5);
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(x+62,y+15);
+  ctx.lineTo(x+75,y-12);
+  ctx.lineTo(x+48,y+5);
+  ctx.fill();
+
+  ctx.fillStyle="#facc15";
+  ctx.fillRect(x+22,y+25,12,8);
+  ctx.fillRect(x+47,y+25,12,8);
+
+  ctx.fillStyle="#111827";
+  ctx.fillRect(x+27,y+43,28,7);
+
+  ctx.strokeStyle="#dc2626";
+  ctx.lineWidth=7;
+  ctx.beginPath();
+  ctx.moveTo(x+65,y+75);
+  ctx.quadraticCurveTo(x+95,y+95,x+85,y+65);
+  ctx.stroke();
+
+ }else{
+  // 守護天使
+  ctx.fillStyle="#ffffff";
+  ctx.beginPath();
+  ctx.moveTo(x+20,y+40);
+  ctx.quadraticCurveTo(x-25,y-5,x-20,y+60);
+  ctx.quadraticCurveTo(x-5,y+85,x+25,y+75);
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(x+60,y+40);
+  ctx.quadraticCurveTo(x+105,y-5,x+100,y+60);
+  ctx.quadraticCurveTo(x+85,y+85,x+55,y+75);
+  ctx.fill();
+
+  ctx.strokeStyle="#c4b5fd";
+  ctx.lineWidth=3;
+
+  for(let i=0;i<3;i++){
+   ctx.beginPath();
+   ctx.moveTo(x+15-i*5,y+35+i*10);
+   ctx.lineTo(x-10-i*2,y+20+i*13);
+   ctx.stroke();
+
+   ctx.beginPath();
+   ctx.moveTo(x+65+i*5,y+35+i*10);
+   ctx.lineTo(x+90+i*2,y+20+i*13);
+   ctx.stroke();
+  }
+
+  ctx.fillStyle="#f8fafc";
+  ctx.beginPath();
+  ctx.moveTo(x+20,y+35);
+  ctx.lineTo(x+60,y+35);
+  ctx.lineTo(x+75,y+90);
+  ctx.lineTo(x+5,y+90);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle="#fcd9bd";
+  ctx.beginPath();
+  ctx.arc(x+40,y+28,22,0,Math.PI*2);
+  ctx.fill();
+
+  ctx.fillStyle="#facc15";
+  ctx.fillRect(x+19,y+8,42,9);
+  ctx.fillRect(x+16,y+14,8,20);
+  ctx.fillRect(x+56,y+14,8,20);
+
+  ctx.fillStyle="#334155";
+  ctx.fillRect(x+29,y+27,5,5);
+  ctx.fillRect(x+47,y+27,5,5);
+
+  ctx.strokeStyle="#facc15";
+  ctx.lineWidth=5;
+  ctx.beginPath();
+  ctx.ellipse(x+40,y-7,25,8,0,0,Math.PI*2);
+  ctx.stroke();
+
+  ctx.fillStyle="#facc15";
+  ctx.fillRect(x+34,y+52,12,12);
+ }
+}
+
+function drawEnemy(e){
+ if(!e.alive)return;
+
+ if(e.type==="danger"){
+  // 踏めない危険モブ
+  ctx.fillStyle="#991b1b";
+  ctx.fillRect(e.x,e.y,e.w,e.h);
+
+  ctx.fillStyle="#f97316";
+  ctx.fillRect(e.x+5,e.y+7,7,7);
+  ctx.fillRect(e.x+18,e.y+7,7,7);
+
+  ctx.fillStyle="#fca5a5";
+  ctx.beginPath();
+  ctx.moveTo(e.x+4,e.y);
+  ctx.lineTo(e.x+9,e.y-9);
+  ctx.lineTo(e.x+14,e.y);
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(e.x+17,e.y);
+  ctx.lineTo(e.x+22,e.y-9);
+  ctx.lineTo(e.x+27,e.y);
+  ctx.fill();
+
+ }else if(e.type==="healer"){
+  // 回復モブ
+  ctx.fillStyle="#fef3c7";
+  ctx.fillRect(e.x,e.y,e.w,e.h);
+
+  ctx.fillStyle="#facc15";
+  ctx.fillRect(e.x+5,e.y+7,6,6);
+  ctx.fillRect(e.x+18,e.y+7,6,6);
+
+  ctx.strokeStyle="#facc15";
+  ctx.lineWidth=3;
+  ctx.beginPath();
+  ctx.ellipse(e.x+14,e.y-4,12,4,0,0,Math.PI*2);
+  ctx.stroke();
+
+  ctx.fillStyle="#22c55e";
+  ctx.fillRect(e.x+12,e.y+18,5,12);
+  ctx.fillRect(e.x+8,e.y+22,13,5);
+
+ }else{
+  ctx.fillStyle="#9333ea";
+  ctx.fillRect(e.x,e.y,e.w,e.h);
+  ctx.fillStyle="white";
+  ctx.fillRect(e.x+6,e.y+7,5,5);
+  ctx.fillRect(e.x+18,e.y+7,5,5);
+ }
+}
+
+function draw(){
+ const s=stages[stageIndex];
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+
+ ctx.fillStyle=s.sky;
+ ctx.fillRect(0,0,960,480);
+
+ ctx.fillStyle="#ffffff55";
+ for(let i=0;i<12;i++){
+  const x=((i*300-cameraX*.25)%1200+1200)%1200-100;
+  const y=65+(i%4)*35;
+  ctx.fillRect(x,y,65,15);
+  ctx.fillRect(x+15,y-12,35,15);
+ }
+
+ ctx.save();
+ ctx.translate(-cameraX,0);
+
+ for(const p of platforms){
+  if(p.x+p.w<cameraX-20||p.x>cameraX+1000)continue;
+  ctx.fillStyle=s.ground;
+  ctx.fillRect(p.x,p.y,p.w,p.h);
+  ctx.fillStyle="#a3e635";
+  ctx.fillRect(p.x,p.y,p.w,5);
+ }
+
+ // ショップ看板
+ ctx.fillStyle="#78350f";
+ ctx.fillRect(shopSignX,GROUND_Y-65,12,65);
+ ctx.fillStyle="#facc15";
+ ctx.fillRect(shopSignX-32,GROUND_Y-90,78,28);
+ ctx.fillStyle="#111827";
+ ctx.font="13px monospace";
+ ctx.fillText("SHOP",shopSignX-23,GROUND_Y-71);
+
+ // チェックポイント
+ ctx.fillStyle="#64748b";
+ ctx.fillRect(checkpoint.x+20,GROUND_Y-65,6,65);
+ ctx.fillStyle="#22c55e";
+ ctx.fillRect(checkpoint.x+26,GROUND_Y-65,27,18);
+
+ // コイン
+ for(const c of coinsOnMap){
+  if(c.taken)continue;
+  ctx.fillStyle="#facc15";
+  ctx.beginPath();
+  ctx.arc(c.x,c.y,9,0,Math.PI*2);
+  ctx.fill();
+  ctx.strokeStyle="#92400e";
+  ctx.stroke();
+ }
+
+ for(const e of enemies){
+  drawEnemy(e);
+ }
+
+ drawBoss();
+
+ // ボスHP
+ if(boss.hp>0){
+  ctx.fillStyle="#111827";
+  ctx.fillRect(boss.x-10,boss.y-25,100,9);
+  ctx.fillStyle="#ef4444";
+  ctx.fillRect(boss.x-10,boss.y-25,100*(boss.hp/boss.maxHp),9);
+
+  ctx.fillStyle="white";
+  ctx.font="13px monospace";
+  ctx.textAlign="center";
+  ctx.fillText(stages[stageIndex].boss,boss.x+40,boss.y-31);
+  ctx.textAlign="left";
+ }
+
+ // ボスの玉
+ for(const b of bullets){
+  ctx.fillStyle=stageIndex===1?"#fb923c":"#fef08a";
+  ctx.beginPath();
+  ctx.arc(b.x,b.y,b.r,0,Math.PI*2);
+  ctx.fill();
+ }
+
+ // 出口
+ ctx.fillStyle=stageCleared?"#22c55e":"#64748b";
+ ctx.fillRect(exitX,GROUND_Y-60,38,60);
+ ctx.fillStyle="white";
+ ctx.fillRect(exitX+10,GROUND_Y-45,6,6);
+
+ // プレイヤー
+ if(!(player.invincible>0&&Math.floor(Date.now()/100)%2===0)){
+  ctx.fillStyle=player.dashTimer>0?"#facc15":"#2563eb";
+  ctx.fillRect(player.x,player.y,player.w,player.h);
+
+  ctx.fillStyle="#fcd34d";
+  ctx.fillRect(player.x+5,player.y+5,18,13);
+
+  ctx.fillStyle="#111827";
+  ctx.fillRect(player.x+9,player.y+9,4,4);
+  ctx.fillRect(player.x+19,player.y+9,4,4);
+ }
+
+ ctx.restore();
+
+ // 進行度バー
+ ctx.fillStyle="#111827aa";
+ ctx.fillRect(15,450,930,12);
+ ctx.fillStyle="#facc15";
+ ctx.fillRect(15,450,930*(player.x/WORLD_WIDTH),12);
+
+ if(!gameStarted){
+  ctx.fillStyle="#0009";
+  ctx.fillRect(0,0,960,480);
+  ctx.fillStyle="white";
+  ctx.font="bold 38px monospace";
+  ctx.fillText("PIXEL QUEST",330,215);
+  ctx.font="18px monospace";
+  ctx.fillText("ゲームスタートを押そう！",340,260);
+ }
+}
+
+function loop(now){
+ const dt=Math.min(now-lastTime,40);
+ lastTime=now;
+
+ if(gameStarted&&!paused&&!gameOver){
+  update(dt);
+ }
+ draw();
+ requestAnimationFrame(loop);
+}
+
+// キー操作
+document.addEventListener("keydown",e=>{
+ if(["ArrowLeft","ArrowRight","ArrowUp"," "].includes(e.key)){
+  e.preventDefault();
+ }
+
+ if(e.key==="Escape"){
+  if(overlay.style.display==="flex"){
+   closePanel();
+  }
+  return;
+ }
+
+ keys[e.key]=true;
+
+ if(e.repeat)return;
+
+ if(e.key===" "||e.key==="ArrowUp"||e.key==="w"||e.key==="W"){
+  jump();
+ }
+
+ if(e.key==="j"||e.key==="J"||e.key==="x"||e.key==="X"){
+  attack();
+ }
+
+ if(e.key==="Shift"){
+  startDash();
+ }
+
+ if(e.key==="e"||e.key==="E"){
+  if(gameStarted&&!paused&&shopAvailable&&nearShop()){
+   openShop();
+  }
+ }
+});
+
+document.addEventListener("keyup",e=>{
+ keys[e.key]=false;
+});
+
+window.addEventListener("blur",()=>{
+ keys={};
+});
+
+$("howButton").addEventListener("click",showHowTo);
+
+$("abilityButton").addEventListener("click",()=>{
+ if(gameStarted&&!paused)openAbility();
+});
+
+$("shopButton").addEventListener("click",()=>{
+ if(gameStarted&&!paused&&shopAvailable)openShop();
+});
+
+showTitle();
+lastTime=performance.now();
+loop(lastTime);
+
+</script>
+</body>
+</html>
